@@ -28,6 +28,11 @@ interface RefreshTokenRepository : R2dbcRepository<RefreshTokenEntity, Long> {
     @Query("UPDATE refresh_tokens SET revoked_at = :now WHERE family_id = :familyId AND revoked_at IS NULL")
     fun revokeFamily(familyId: UUID, now: Instant): Mono<Int>
 
+    // 끊긴 행을 찾지 않고 살아 있는 행을 찾는다 — 만료된 행은 지워지므로, 끊긴 행을 찾으면 지워진 뒤 그 접근 JWT 가 되살아난다.
+    // 갱신으로 바뀐 행도 끊기기 전에는 살아 있는 것으로 센다.
+    @Query("SELECT EXISTS (SELECT 1 FROM refresh_tokens WHERE family_id = :familyId AND revoked_at IS NULL AND expires_at > :now)")
+    fun hasLiveToken(familyId: UUID, now: Instant): Mono<Boolean>
+
     // 바뀐 행도 만료 전에는 남긴다 — 일찍 지우면 훔친 옛 토큰이 '모르는 토큰' 이 되어 계열 끊기가 걸리지 않는다.
     @Modifying
     @Query("DELETE FROM refresh_tokens WHERE expires_at < :now")

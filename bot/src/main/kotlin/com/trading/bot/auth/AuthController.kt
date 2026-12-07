@@ -106,7 +106,7 @@ class AuthController(
             is RefreshTokenService.Refresh.Rotated -> {
                 val user = result.user
                 ResponseEntity.ok()
-                    .header(HttpHeaders.SET_COOKIE, authCookie(request, jwtProvider.generateToken(user.id!!, user.username)).toString())
+                    .header(HttpHeaders.SET_COOKIE, authCookie(request, jwtProvider.generateToken(user.id!!, user.username, result.familyId)).toString())
                     .header(HttpHeaders.SET_COOKIE, refreshCookie(request, result.token, result.lifetime).toString())
                     .body(mapOf("status" to "refreshed"))
             }
@@ -115,7 +115,7 @@ class AuthController(
         }
     }
 
-    // 접근 JWT 가 이미 만료돼도 refresh 쿠키로 그 로그인(계열)을 끊는다. 쿠키는 내릴 때와 같은 Path 로 지워야 지워진다.
+    // 접근 JWT 가 이미 만료돼도 refresh 쿠키로, refresh 쿠키가 없어도 접근 JWT 로 그 로그인(계열)을 끊는다. 쿠키는 내릴 때와 같은 Path 로 지워야 지워진다.
     @PostMapping("/logout")
     suspend fun logout(request: ServerHttpRequest, response: ServerHttpResponse): Map<String, String> {
         // 서버에서 끊지 못해도 이 브라우저의 쿠키는 지운다. 끊지 못한 로그인은 ERROR(Discord)로 알린다.
@@ -126,23 +126,27 @@ class AuthController(
     }
 
     private suspend fun signIn(user: UserEntity, remember: Boolean, request: ServerHttpRequest, response: ServerHttpResponse): AuthResponse {
+        val issued = refreshTokens.issue(user.id!!, remember)
+        val token = jwtProvider.generateToken(user.id, user.username, issued.familyId)
         // 이 브라우저에 남은 옛 로그인을 끊는다 — 그 토큰이 새어 나갔어도 다시 로그인하면 더는 쓰이지 않는다.
+        // 새 로그인을 만든 뒤에 끊는다. 먼저 끊으면 발급이 실패했을 때 쓰던 로그인까지 잃는다.
         revokePresented(request, "login")
-        val token = jwtProvider.generateToken(user.id!!, user.username)
-        val issued = refreshTokens.issue(user.id, remember)
         response.addCookie(authCookie(request, token))
         response.addCookie(refreshCookie(request, issued.token, issued.lifetime))
         return AuthResponse(token = token, username = user.username)
     }
 
     private suspend fun revokePresented(request: ServerHttpRequest, during: String) {
-        val presented = request.cookies.getFirst(REFRESH_COOKIE)?.value?.takeIf { it.isNotBlank() } ?: return
+        val refreshToken = request.cookies.getFirst(REFRESH_COOKIE)?.value?.takeIf { it.isNotBlank() }
+        // refresh 쿠키를 잃었거나 쿠키를 쓰지 않는 호출자의 로그인도 끊는다.
+        val accessToken = request.accessToken()?.let(jwtProvider::validate)
         try {
-            refreshTokens.revoke(presented)
+            refreshToken?.let { refreshTokens.revoke(it) }
+            accessToken?.let { refreshTokens.revokeLogin(it.familyId) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.error("[AUTH] {} 중 이전 로그인 유지 토큰을 서버에서 끊지 못했다 — 그 토큰은 만료까지 쓰일 수 있다: {}", during, e.message)
+            log.error("[AUTH] {} 중 이전 로그인을 서버에서 끊지 못했다 — 그 토큰은 만료까지 쓰일 수 있다: {}", during, e.message)
         }
     }
 
@@ -204,6 +208,6 @@ data class AuthRequest(
 
 data class AuthResponse(val token: String, val username: String)
 
-private const val TOKEN_COOKIE = "token"
+internal const val TOKEN_COOKIE = "token"
 private const val REFRESH_COOKIE = "refresh"
 private const val REFRESH_PATH = "/api/auth"

@@ -41,7 +41,7 @@ class AuthControllerPasswordLengthTest {
         every { userRepository.count() } returns Mono.just(0L)
         every { secrets.encryptUpbitKeys(null, null) } returns (null to null)
         every { userRepository.save(any()) } answers { Mono.just(firstArg<UserEntity>().copy(id = 1L)) }
-        every { jwtProvider.generateToken(any(), any()) } returns "jwt"
+        every { jwtProvider.generateToken(any(), any(), any()) } returns "jwt"
 
         val result = runCatching {
             controller.register(AuthRequest("owner", overLimit), request(), MockServerHttpResponse())
@@ -68,7 +68,7 @@ class AuthControllerPasswordLengthTest {
         // bcrypt 는 앞 72바이트만 쓰므로 24자(72바이트)의 해시가 75바이트 입력과 맞는다.
         val stored = UserEntity(id = 1L, username = "owner", password = passwordEncoder.encode("가".repeat(24)))
         every { userRepository.findByUsername("owner") } returns Mono.just(stored)
-        every { jwtProvider.generateToken(1L, "owner") } returns "jwt"
+        every { jwtProvider.generateToken(1L, "owner", any()) } returns "jwt"
 
         val result = runCatching {
             controller.login(AuthRequest("owner", overLimit), request(), MockServerHttpResponse())
