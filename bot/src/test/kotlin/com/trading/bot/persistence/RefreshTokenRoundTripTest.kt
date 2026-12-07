@@ -309,6 +309,7 @@ class RefreshTokenRoundTripTest {
                 assertThat(ctx).hasNotFailed()
                 val client = WebTestClient.bindToApplicationContext(ctx).build()
                 fun probe(token: String) = client.get().uri("/probe").cookie("token", token).exchange()
+
                 // /refresh 는 쿠키를 헤더로 직접 써서 responseCookies 에 보이지 않는다.
                 fun cookies(response: WebTestClient.ResponseSpec): Map<String, String> =
                     response.expectStatus().isOk.returnResult(String::class.java).responseHeaders[HttpHeaders.SET_COOKIE].orEmpty()
