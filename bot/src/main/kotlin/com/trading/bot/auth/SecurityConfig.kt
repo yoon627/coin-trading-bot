@@ -18,6 +18,7 @@ import reactor.core.publisher.Mono
 @EnableWebFluxSecurity
 class SecurityConfig(
     private val jwtProvider: JwtProvider,
+    private val refreshTokens: RefreshTokenService,
     @Value("\${APP_DOMAIN:}") private val appDomain: String,
 ) {
 
@@ -40,7 +41,7 @@ class SecurityConfig(
                     .pathMatchers("/actuator/health", "/actuator/info").permitAll()
                     .anyExchange().authenticated()
             }
-            .addFilterAt(JwtAuthFilter(jwtProvider), SecurityWebFiltersOrder.AUTHENTICATION)
+            .addFilterAt(JwtAuthFilter(jwtProvider, refreshTokens), SecurityWebFiltersOrder.AUTHENTICATION)
             .build()
     }
 

@@ -11,7 +11,9 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.verify
 import java.time.Duration
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -33,10 +35,13 @@ class AuthControllerRefreshTest {
         every { encode(any()) } returns "hash"
     }
     private val jwtProvider = mockk<JwtProvider> {
-        every { generateToken(any(), any()) } returns "access-jwt"
+        every { generateToken(any(), any(), any()) } returns "access-jwt"
         every { expiration } returns java.time.Duration.ofHours(1)
     }
-    private val refreshTokens = mockk<RefreshTokenService>(relaxed = true)
+    private val family = UUID.randomUUID()
+    private val refreshTokens = mockk<RefreshTokenService>(relaxed = true) {
+        coEvery { issue(any(), any()) } returns RefreshTokenService.Issued("rt-1", Duration.ofHours(1), family)
+    }
     private val user = UserEntity(id = 1L, username = "owner", password = "hash")
 
     // 앱의 ObjectMapper 와 같은 이름 규칙 — camelCase 키는 조용히 버려진다.
@@ -62,7 +67,7 @@ class AuthControllerRefreshTest {
     @Test
     fun `login sets an httpOnly strict refresh cookie scoped to the auth path, remembered for thirty days`() {
         every { userRepository.findByUsername("owner") } returns Mono.just(user)
-        coEvery { refreshTokens.issue(1L, true) } returns RefreshTokenService.Issued("rt-1", Duration.ofDays(30))
+        coEvery { refreshTokens.issue(1L, true) } returns RefreshTokenService.Issued("rt-1", Duration.ofDays(30), family)
 
         val set = cookies(login(remember = true).expectStatus().isOk)
 
@@ -71,6 +76,7 @@ class AuthControllerRefreshTest {
         assertThat(Regex("Max-Age=(\\d+)").find(refresh)!!.groupValues[1].toLong()).isEqualTo(30L * 24 * 3600)
         assertThat(set).anySatisfy { assertThat(it).startsWith("token=access-jwt") }
         coVerify { refreshTokens.issue(1L, true) }
+        verify { jwtProvider.generateToken(1L, "owner", family) }
     }
 
     // 접근 JWT 쿠키는 JWT 수명만큼만 남긴다 — 만료 뒤에는 로그인 유지 쿠키로 새로 받는다.
@@ -94,11 +100,12 @@ class AuthControllerRefreshTest {
             .bodyValue("""{"username":"owner","password":"long-enough-pass"}""").exchange().expectStatus().isOk
 
         coVerify(exactly = 2) { refreshTokens.issue(1L, false) }
+        verify(exactly = 2) { jwtProvider.generateToken(1L, "owner", family) }
     }
 
     @Test
     fun `refresh swaps both cookies and puts no token in the body`() {
-        coEvery { refreshTokens.refresh<UserEntity>("rt-1", any()) } returns RefreshTokenService.Refresh.Rotated(user, "rt-2", Duration.ofHours(1))
+        coEvery { refreshTokens.refresh<UserEntity>("rt-1", any()) } returns RefreshTokenService.Refresh.Rotated(user, "rt-2", Duration.ofHours(1), family)
 
         val result = client.post().uri("/api/auth/refresh").cookie("refresh", "rt-1").exchange().expectStatus().isOk
         val body = result.expectBody(String::class.java).returnResult()
@@ -107,6 +114,7 @@ class AuthControllerRefreshTest {
         assertThat(set).anySatisfy { assertThat(it).startsWith("token=access-jwt") }
         assertThat(set).anySatisfy { assertThat(it).startsWith("refresh=rt-2").contains("Path=/api/auth") }
         assertThat(body.responseBody).doesNotContain("access-jwt").doesNotContain("rt-2")
+        verify { jwtProvider.generateToken(1L, "owner", family) }
     }
 
     // 다른 탭이 같은 토큰으로 방금 바꿨다 — 쿠키를 지우면 그 탭이 받은 새 쿠키까지 지운다.
@@ -156,6 +164,17 @@ class AuthControllerRefreshTest {
     }
 
     @Test
+    fun `a login that cannot be issued keeps the login the browser already held`() {
+        every { userRepository.findByUsername("owner") } returns Mono.just(user)
+        coEvery { refreshTokens.issue(any(), any()) } throws IllegalStateException("db down")
+
+        client.post().uri("/api/auth/login").cookie("refresh", "old-rt").contentType(MediaType.APPLICATION_JSON)
+            .bodyValue("""{"username":"owner","password":"long-enough-pass"}""").exchange().expectStatus().is5xxServerError
+
+        coVerify(exactly = 0) { refreshTokens.revoke(any()) }
+    }
+
+    @Test
     fun `logout clears both cookies even when the server cannot revoke`() {
         coEvery { refreshTokens.revoke(any()) } throws IllegalStateException("db down")
 
@@ -163,6 +182,17 @@ class AuthControllerRefreshTest {
 
         assertThat(set).anySatisfy { assertThat(it).startsWith("token=;").contains("Max-Age=0") }
         assertThat(set).anySatisfy { assertThat(it).startsWith("refresh=;").contains("Max-Age=0") }
+    }
+
+    // Bearer 호출자나 refresh 쿠키를 잃은 브라우저도 로그아웃하면 그 접근 JWT 가 바로 막혀야 한다.
+    @Test
+    fun `logout without a refresh cookie revokes the login named in the access token`() {
+        every { jwtProvider.validate("jwt") } returns AccessToken(1L, family)
+
+        client.post().uri("/api/auth/logout").cookie("token", "jwt").exchange().expectStatus().isOk
+        client.post().uri("/api/auth/logout").header(HttpHeaders.AUTHORIZATION, "Bearer jwt").exchange().expectStatus().isOk
+
+        coVerify(exactly = 2) { refreshTokens.revokeLogin(family) }
     }
 
     @Test

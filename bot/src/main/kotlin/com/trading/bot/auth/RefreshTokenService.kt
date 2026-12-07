@@ -15,6 +15,7 @@ import kotlinx.coroutines.reactor.mono
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.transaction.reactive.TransactionalOperator
+import reactor.core.publisher.Mono
 
 /**
  * 로그인 유지용 리프레시 토큰. 원문은 쿠키에만 있고 DB 에는 SHA-256 hex 만 둔다. 쓸 때마다 같은 계열의 새 토큰으로 바꾸고,
@@ -31,10 +32,10 @@ class RefreshTokenService(
     private val random = SecureRandom()
 
     /** [lifetime] 은 이 서비스의 시계로 잰 남은 수명 — 쿠키 Max-Age 로 그대로 쓴다. */
-    data class Issued(val token: String, val lifetime: Duration)
+    data class Issued(val token: String, val lifetime: Duration, val familyId: UUID)
 
     sealed interface Refresh<out U> {
-        data class Rotated<U>(val user: U, val token: String, val lifetime: Duration) : Refresh<U>
+        data class Rotated<U>(val user: U, val token: String, val lifetime: Duration, val familyId: UUID) : Refresh<U>
 
         /** 같은 토큰으로 다른 탭이 방금 바꿨다. 쿠키를 건드리지 않는다 — 그 탭이 받은 새 쿠키가 이미 저장소에 있다. */
         data object Concurrent : Refresh<Nothing>
@@ -60,11 +61,12 @@ class RefreshTokenService(
         val now = clock.instant()
         repository.deleteExpired(now).awaitSingle()
         val token = newToken()
+        val familyId = UUID.randomUUID()
         val lifetime = if (remember) REMEMBER_FOR else SESSION_FOR
         repository.save(
-            RefreshTokenEntity(userId = userId, familyId = UUID.randomUUID(), tokenHash = hash(token), remember = remember, expiresAt = now.plus(lifetime)),
+            RefreshTokenEntity(userId = userId, familyId = familyId, tokenHash = hash(token), remember = remember, expiresAt = now.plus(lifetime)),
         ).awaitSingle()
-        return Issued(token, lifetime)
+        return Issued(token, lifetime, familyId)
     }
 
     /**
@@ -86,7 +88,7 @@ class RefreshTokenService(
                         RefreshTokenEntity(userId = old.userId, familyId = old.familyId, tokenHash = hash(next), remember = old.remember, expiresAt = expiresAt),
                     ).awaitSingle()
                     val user = loadUser(old.userId) ?: throw MissingUser()
-                    Refresh.Rotated(user, next, Duration.between(now, expiresAt))
+                    Refresh.Rotated(user, next, Duration.between(now, expiresAt), old.familyId)
                 },
             ).awaitSingleOrNull()
         } catch (_: MissingUser) {
@@ -109,6 +111,12 @@ class RefreshTokenService(
         val row = repository.findByTokenHash(hash(token)).awaitSingleOrNull() ?: return
         revokeFamily(row.familyId, clock.instant())
     }
+
+    /** 로그아웃·다시 로그인: refresh 쿠키가 없어도 접근 JWT 에 적힌 로그인을 끊는다. */
+    suspend fun revokeLogin(familyId: UUID) = revokeFamily(familyId, clock.instant())
+
+    /** 이 로그인이 아직 살아 있는가 — 로그아웃·재사용 감지로 끊겼거나, 기간이 끝났거나, 사용자가 지워졌으면 false. */
+    fun isLive(familyId: UUID): Mono<Boolean> = repository.hasLiveToken(familyId, clock.instant())
 
     // 한 문장은 시작 때 보이는 행만 바꾼다 — 그사이 진행 중이던 갱신이 넣은 새 토큰은 다음 문장이 잡는다. 더 바꿀 것이 없을 때까지.
     private suspend fun revokeFamily(familyId: UUID, now: Instant) {

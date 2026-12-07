@@ -44,7 +44,7 @@ class AuthControllerRegistrationTest {
     fun setup() {
         every { passwordEncoder.encode(any()) } returns "hash"
         every { secrets.encryptUpbitKeys(null, null) } returns (null to null)
-        every { jwtProvider.generateToken(any(), any()) } returns "jwt"
+        every { jwtProvider.generateToken(any(), any(), any()) } returns "jwt"
     }
 
     private suspend fun register(username: String, response: MockServerHttpResponse = MockServerHttpResponse()) =
