@@ -26,7 +26,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.slf4j.LoggerFactory
 import kotlin.math.max
-import kotlin.math.min
 
 /** 트레이더가 읽고 바꾸는 엔진의 관리 목록. 상태·작업자·활성 목록은 엔진이 가진다. */
 internal interface TickerRoster {
@@ -158,7 +157,7 @@ internal class TickerTrader(
     private suspend fun tradeBuy(ticker: String, state: TradingState, trade: PriceSample, orders: TradeOrders): TradeOutcome {
         val price = trade.price
         if (orders != TradeOrders.ALL || !mayEnterOnTrade(ticker, state, price)) return TradeOutcome.NO_ORDER
-        val candles = dailyCandlesAt(ticker, price) ?: return TradeOutcome.NO_ORDER
+        val candles = tradeDailyCandles(ticker) ?: return TradeOutcome.NO_ORDER
         if (!strategy.shouldBuyNormalized(candles, price, tradingProperties)) return TradeOutcome.NO_ORDER
         return buyWindow.withWindow(ticker) {
             // 창구를 기다리는 동안 다른 경로가 상태를 바꿨거나 체결이 낡았을 수 있다.
@@ -179,25 +178,23 @@ internal class TickerTrader(
             !roster.isExitOnly(ticker) && roster.state(ticker) === state && !positionManager.entriesPausedNow()
 
     /**
-     * 저장소 일봉의 오늘 봉 종가를 체결 가격으로 바꾼 사본. 저장소 일봉은 1분봉 polling 이라 약 1분 늦다(소유자 결정 2026-11-22).
-     * 오늘 봉이 없거나 모자라면 null — 체결 경로는 REST 일봉을 부르지 않고 바퀴가 REST 로 판단한다.
+     * 체결 경로의 매수 판단에 쓰는 저장소 일봉. 오늘 봉이 없거나 모자라면 null — 체결 경로는 REST 일봉을 부르지 않고 바퀴가 REST 로 판단한다.
      */
-    private fun dailyCandlesAt(ticker: String, price: Double): List<NormalizedCandle>? {
+    private fun tradeDailyCandles(ticker: String): List<NormalizedCandle>? {
         val minCandles = effectiveMinCandles(strategy)
         val stored = loadStoreDailyCandles(ticker, minCandles) ?: run {
             warnTradeCandlesMissing(ticker, minCandles)
             return null
         }
         val dayOpen = currentTradingDayOpen()
-        val today = stored.first()
-        if (!isCurrentDay(today.openTime, dayOpen)) {
+        val newestOpen = stored.first().openTime
+        if (!isCurrentDay(newestOpen, dayOpen)) {
             if (pastBoundaryGrace(dayOpen)) {
-                warnStaleDailyCandle("store", ticker, dayOpen, today.openTime, "trades do not evaluate buys; the round falls back to REST")
+                warnStaleDailyCandle("store", ticker, dayOpen, newestOpen, "trades do not evaluate buys; the round falls back to REST")
             }
             return null
         }
-        val live = today.copy(closePrice = price, highPrice = max(today.highPrice, price), lowPrice = min(today.lowPrice, price))
-        return listOf(live) + stored.drop(1)
+        return stored
     }
 
     private fun warnTradeCandlesMissing(ticker: String, minCandles: Int) {

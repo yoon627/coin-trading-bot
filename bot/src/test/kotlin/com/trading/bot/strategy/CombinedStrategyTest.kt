@@ -29,10 +29,16 @@ class CombinedStrategyTest {
             )
         }.reversed()
 
-    // +3/−2 로 오르는 21봉: 돌파가 = 112 + (113−108)×0.5 = 114.5, MA5 110 > MA20 106.5, RSI ≈ 59
+    // +3/−2 로 오르는 21봉: 돌파가 = 112 + (113−108)×0.5 = 114.5. 현재가 115 에서 MA5 111 > MA20 106.75, RSI ≈ 66
     private val uptrend = daily(
         100.0, 103.0, 101.0, 104.0, 102.0, 105.0, 103.0, 106.0, 104.0, 107.0, 105.0,
         108.0, 106.0, 109.0, 107.0, 110.0, 108.0, 111.0, 109.0, 112.0, 110.0,
+    )
+
+    // −3/+2 로 내리는 21봉: 돌파가 = 108 + (112−107)×0.5 = 110.5
+    private val downtrend = daily(
+        120.0, 117.0, 119.0, 116.0, 118.0, 115.0, 117.0, 114.0, 116.0, 113.0, 115.0,
+        112.0, 114.0, 111.0, 113.0, 110.0, 112.0, 109.0, 111.0, 108.0, 110.0,
     )
 
     @Test
@@ -47,32 +53,40 @@ class CombinedStrategyTest {
 
     @Test
     fun `does not buy without a short over long MA uptrend`() = runTest {
-        // −3/+2 로 내리는 21봉: 돌파가 = 108 + (112−107)×0.5 = 110.5 는 넘고 RSI ≈ 41 이지만 MA5 110 < MA20 113.5
-        val downtrend = daily(
-            120.0, 117.0, 119.0, 116.0, 118.0, 115.0, 117.0, 114.0, 116.0, 113.0, 115.0,
-            112.0, 114.0, 111.0, 113.0, 110.0, 112.0, 109.0, 111.0, 108.0, 110.0,
-        )
+        // 돌파가는 넘고 RSI ≈ 42 이지만 MA5 110.2 < MA20 113.55
         assertFalse(strategy.shouldBuy(downtrend, 111.0, config))
     }
 
     @Test
+    fun `computes RSI with the current price as today's close`() = runTest {
+        // 봉의 종가 110 으로는 RSI ≈ 59 지만 현재가 125 로는 ≈ 73
+        assertFalse(strategy.shouldBuy(uptrend, 125.0, config))
+    }
+
+    @Test
+    fun `computes the moving averages with the current price as today's close`() = runTest {
+        // 봉의 종가 110 으로는 MA5 110 < MA20 113.5 지만 현재가 135 로는 115 > 114.75 (RSI ≈ 65)
+        assertTrue(strategy.shouldBuy(downtrend, 135.0, config))
+    }
+
+    @Test
     fun `does not buy when RSI is above the band`() = runTest {
-        // 매일 +1: 돌파가 = 119 + (120−117)×0.5 = 120.5 는 넘고 MA5 118 > MA20 110.5 지만 하락이 없어 RSI 100
+        // 매일 +1: 돌파가 = 119 + (120−117)×0.5 = 120.5 는 넘고 MA5 118.2 > MA20 110.55 지만 하락이 없어 RSI 100
         val straightUp = daily(*DoubleArray(21) { 100.0 + it })
         assertFalse(strategy.shouldBuy(straightUp, 121.0, config))
     }
 
     @Test
     fun `does not buy when RSI is below the band`() = runTest {
-        // 첫날 반토막 뒤 매일 +1: 돌파가 = 118 + (119−116)×0.5 = 119.5 는 넘고 MA5 117 > MA20 109.5 지만
-        // 첫날 손실이 Wilder 평균에 남아 RSI ≈ 17
+        // 첫날 반토막 뒤 매일 +1: 돌파가 = 118 + (119−116)×0.5 = 119.5 는 넘고 MA5 117.2 > MA20 109.55 지만
+        // 첫날 손실이 Wilder 평균에 남아 RSI ≈ 18
         val crashThenRecover = daily(200.0, *DoubleArray(20) { 100.0 + it })
         assertFalse(strategy.shouldBuy(crashThenRecover, 120.0, config))
     }
 
     @Test
     fun `does not buy with fewer than 21 daily candles`() = runTest {
-        // 가장 오래된 봉 하나만 뺀 20봉. 나머지 세 조건은 그대로 만족한다(RSI ≈ 57)
+        // 가장 오래된 봉 하나만 뺀 20봉. 나머지 세 조건은 그대로 만족한다(RSI ≈ 64)
         assertFalse(strategy.shouldBuy(uptrend.dropLast(1), 115.0, config))
     }
 
@@ -92,5 +106,6 @@ class CombinedStrategyTest {
         }
         assertTrue(strategy.shouldBuyNormalized(normalized, 115.0, config))
         assertFalse(strategy.shouldBuyNormalized(normalized, 114.5, config))
+        assertFalse(strategy.shouldBuyNormalized(normalized, 125.0, config), "오늘 종가는 현재가로 본다")
     }
 }
