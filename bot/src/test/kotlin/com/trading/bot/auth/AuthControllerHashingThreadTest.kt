@@ -55,7 +55,8 @@ class AuthControllerHashingThreadTest {
 
         assertEquals(2, hashedOn.size, "matches·encode 가 한 번씩 불려야 한다")
         hashedOn.forEach { assertNotSame(caller, it, "해시가 요청 스레드(${caller.name})에서 돌았다") }
-        assertEquals(listOf("hash-lane", "hash-lane"), hashedOn.map { it.name })
+        // 코루틴 디버그 모드는 도는 동안 스레드 이름 뒤에 " @coroutine#n" 을 붙이고, 결과를 넘긴 뒤에야 되돌린다.
+        assertEquals(listOf("hash-lane", "hash-lane"), hashedOn.map { it.name.substringBefore(" @") })
         hashThread.shutdown()
     }
 }
