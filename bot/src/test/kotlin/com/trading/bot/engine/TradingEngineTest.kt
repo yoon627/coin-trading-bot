@@ -2,10 +2,9 @@ package com.trading.bot.engine
 
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
-import ch.qos.logback.classic.spi.ILoggingEvent
-import ch.qos.logback.core.read.ListAppender
 import com.trading.bot.client.UpbitApiException
 import com.trading.bot.client.UpbitClient
+import com.trading.bot.concurrentLogAppender
 import com.trading.bot.domain.FeeBasis
 import com.trading.bot.domain.SellReason
 import com.trading.bot.domain.Ticker
@@ -104,7 +103,7 @@ class TradingEngineTest {
     fun `엔진 시작 때 설정 경고를 수준대로 로그로 낸다`(): Unit = runBlocking {
         // 매수가 모두 건너뛰어지는 조합은 Discord 로 가는 ERROR, 익절 ≤ 수수료는 WARN 이다.
         val logger = LoggerFactory.getLogger(TradingEngine::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             val fee = 0.001
@@ -149,7 +148,7 @@ class TradingEngineTest {
         }
         // 종목 처리 오류는 트레이더가, 시계·작업자 오류는 엔진이 남긴다.
         val loggers = listOf(TradingEngine::class.java, TickerTrader::class.java).map { LoggerFactory.getLogger(it) as Logger }
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         loggers.forEach { it.addAppender(appender) }
 
         try {
@@ -178,7 +177,7 @@ class TradingEngineTest {
     fun `정지 없이 끝난 루프는 ERROR 로 알리고 생존 판정이 거짓이 된다`(): Unit = runBlocking {
         every { dailyResetManager.getTradingDate() } throws StackOverflowError("boom")
         val logger = LoggerFactory.getLogger(TradingEngine::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             val engine = createEngine()
@@ -201,7 +200,7 @@ class TradingEngineTest {
     @Test
     fun `정지로 끝난 루프는 ENGINE DEAD 를 남기지 않는다`(): Unit = runBlocking {
         val logger = LoggerFactory.getLogger(TradingEngine::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             val engine = createEngine()
