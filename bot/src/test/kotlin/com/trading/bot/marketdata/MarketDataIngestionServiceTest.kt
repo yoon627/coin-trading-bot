@@ -35,6 +35,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
+import org.springframework.http.HttpHeaders
+import org.springframework.web.reactive.function.client.WebClientResponseException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MarketDataIngestionServiceTest {
@@ -632,5 +634,119 @@ class MarketDataIngestionServiceTest {
         service.syncCandleMarkets(collected, listOf("BTC/KRW", "ETH/KRW"))
         coVerify(exactly = 2) { feed.getCandles("ETH/KRW", CandleInterval.D1, any()) }
         coVerify(exactly = 1) { feed.getCandles("BTC/KRW", CandleInterval.D1, any()) }
+    }
+
+    // --- 업비트에 없는 마켓 ---
+
+    private val notFound = WebClientResponseException.create(404, "Not Found", HttpHeaders(), ByteArray(0), null)
+
+    private suspend fun rounds(count: Int, vararg markets: String) = repeat(count) { service.collectCandlesRound(markets.toList()) }
+
+    private fun m1Requests(market: String, times: Int) = coVerify(exactly = times) { feed.getCandles(market, CandleInterval.M1, any()) }
+
+    @Test
+    fun `분봉이 세 번 404 인 마켓은 ERROR 한 번 뒤 수집을 멈추고 다른 마켓은 계속 받는다`() = errorLog { errors ->
+        runTest {
+            coEvery { feed.getCandles("GONE/KRW", any(), any()) } throws notFound
+
+            rounds(2, "GONE/KRW", "BTC/KRW")
+            assertEquals(emptyList<String>(), errors())
+            rounds(3, "GONE/KRW", "BTC/KRW")
+
+            m1Requests("GONE/KRW", 3)
+            m1Requests("BTC/KRW", 5)
+            assertEquals(1, errors().count { "GONE/KRW" in it && "BTC/KRW" !in it }, "${errors()}")
+            verify(exactly = 1) { aggregator.forget(Exchange.UPBIT, "GONE/KRW") }
+        }
+    }
+
+    // 일시 오류로 멈춘 마켓의 일봉을 바로 지우면 체결 매수가 꺼지고 엔진들이 REST 일봉으로 몰린다.
+    @Test
+    fun `멈춘 마켓의 저장소는 30분 뒤 확인도 404 여야 지운다`() = runTest {
+        coEvery { feed.getCandles("GONE/KRW", CandleInterval.M1, any()) } throws notFound
+        coEvery { feed.getCandles("GONE/KRW", CandleInterval.D1, any()) } throws RuntimeException("timeout") andThenThrows notFound
+        rounds(3, "GONE/KRW")
+        clock.now = clock.now.plusSeconds(30 * 60)
+        service.retryFailedSeeds()
+        verify(exactly = 0) { store.forget(any(), any()) }
+
+        clock.now = clock.now.plusSeconds(30 * 60)
+        service.retryFailedSeeds()
+
+        verify(exactly = 1) { store.forget(Exchange.UPBIT, "GONE/KRW") }
+    }
+
+    @Test
+    fun `404 가 아닌 실패로는 멈추지 않고, 사이에 성공하면 404 를 처음부터 센다`() = runTest {
+        coEvery { feed.getCandles("ETH/KRW", CandleInterval.M1, any()) } throws RuntimeException("timeout")
+        coEvery { feed.getCandles("BTC/KRW", CandleInterval.M1, any()) } throws notFound andThenThrows notFound andThen emptyList() andThenThrows notFound
+
+        rounds(5, "ETH/KRW", "BTC/KRW")
+
+        m1Requests("ETH/KRW", 5)
+        m1Requests("BTC/KRW", 5)
+    }
+
+    @Test
+    fun `404 사이의 다른 실패는 횟수를 되돌리지 않는다`() = runTest {
+        coEvery { feed.getCandles("GONE/KRW", CandleInterval.M1, any()) } throws notFound andThenThrows RuntimeException("timeout") andThenThrows notFound
+
+        rounds(6, "GONE/KRW")
+
+        m1Requests("GONE/KRW", 4)
+    }
+
+    // 업비트의 일시 오류로 멈췄을 수 있다.
+    @Test
+    fun `멈춘 마켓은 30분마다 시드로 확인해 돌아오면 다시 받고, 그래도 404 면 알리지 않고 다시 멈춘다`() = errorLog { errors ->
+        runTest {
+            coEvery { feed.getCandles("GONE/KRW", CandleInterval.M1, any()) } throws notFound
+            coEvery { feed.getCandles("GONE/KRW", CandleInterval.D1, any()) } returns emptyList()
+            rounds(3, "GONE/KRW")
+
+            clock.now = clock.now.plusSeconds(30 * 60 - 1)
+            service.retryFailedSeeds()
+            rounds(1, "GONE/KRW")
+            m1Requests("GONE/KRW", 3)
+
+            clock.now = clock.now.plusSeconds(1)
+            service.retryFailedSeeds()
+            rounds(2, "GONE/KRW")
+            m1Requests("GONE/KRW", 4)
+            assertEquals(1, errors().size, "${errors()}")
+
+            coEvery { feed.getCandles("GONE/KRW", CandleInterval.M1, any()) } returns emptyList()
+            clock.now = clock.now.plusSeconds(30 * 60)
+            service.retryFailedSeeds()
+            rounds(2, "GONE/KRW")
+            m1Requests("GONE/KRW", 6)
+        }
+    }
+
+    @Test
+    fun `멈춘 마켓은 전일 일봉 대조에서 빠져 대조 지연 ERROR 를 내지 않는다`() = errorLog { errors ->
+        runTest {
+            coEvery { feed.getCandles("GONE/KRW", any(), any()) } throws notFound
+            service.reconcilePreviousDay(listOf("GONE/KRW"))
+            rounds(3, "GONE/KRW")
+
+            clock.now = clock.now.plus(1, ChronoUnit.HOURS)
+            service.reconcilePreviousDay(listOf("GONE/KRW"))
+
+            assertEquals(emptyList<String>(), errors().filter { "[DAILY CANDLE]" in it })
+            coVerify(exactly = 1) { feed.getCandles("GONE/KRW", CandleInterval.D1, any()) }
+        }
+    }
+
+    @Test
+    fun `목록에서 빠졌다 돌아온 마켓은 404 를 처음부터 센다`() = runTest {
+        coEvery { feed.getCandles("GONE/KRW", any(), any()) } throws notFound
+        rounds(3, "GONE/KRW")
+
+        service.syncCandleMarkets(listOf("GONE/KRW"), emptyList())
+        service.syncCandleMarkets(emptyList(), listOf("GONE/KRW"))
+        rounds(1, "GONE/KRW")
+
+        m1Requests("GONE/KRW", 4)
     }
 }
