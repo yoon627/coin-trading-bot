@@ -3,6 +3,7 @@ package com.trading.bot.characterization
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
+import com.trading.bot.concurrentLogAppender
 import com.trading.bot.domain.Account
 import com.trading.bot.domain.TradeRecord
 import java.time.Clock
@@ -38,7 +39,7 @@ internal fun btc(balance: String, avg: String = "50000000", locked: String = "0"
 /** [type] 로거에 남은 메시지를 [block] 동안 모은다. */
 internal inline fun <T> capturingLogs(type: Class<*>, block: (ListAppender<ILoggingEvent>) -> T): T {
     val logger = LoggerFactory.getLogger(type) as Logger
-    val logs = ListAppender<ILoggingEvent>().apply { start() }
+    val logs = concurrentLogAppender()
     logger.addAppender(logs)
     try {
         return block(logs)
