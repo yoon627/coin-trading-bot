@@ -32,7 +32,7 @@ class AuthControllerHashingThreadTest {
         override fun matches(rawPassword: CharSequence, encodedPassword: String): Boolean = true.also { hashedOn += Thread.currentThread() }
     }
     private val jwtProvider = mockk<JwtProvider> {
-        every { generateToken(any(), any()) } returns "jwt"
+        every { generateToken(any(), any(), any()) } returns "jwt"
         every { expiration } returns java.time.Duration.ofHours(1)
     }
     private val secrets = mockk<UserSecretsService> { every { encryptUpbitKeys(null, null) } returns (null to null) }

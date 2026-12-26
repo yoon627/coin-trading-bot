@@ -3,6 +3,8 @@ package com.trading.bot.auth
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -15,6 +17,7 @@ import org.springframework.context.annotation.ComponentScan
 import org.springframework.context.annotation.Configuration
 import org.springframework.context.annotation.FilterType
 import org.springframework.http.HttpHeaders
+import org.springframework.http.HttpStatus
 import org.springframework.security.authentication.BadCredentialsException
 import org.springframework.security.authentication.ReactiveAuthenticationManager
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
@@ -23,6 +26,7 @@ import org.springframework.test.web.reactive.server.WebTestClient
 import org.springframework.web.reactive.config.EnableWebFlux
 import org.springframework.web.reactive.function.server.bodyValueAndAwait
 import org.springframework.web.reactive.function.server.coRouter
+import reactor.core.publisher.Mono
 
 /** auth 패키지를 실제 애노테이션 그대로 스캔해 필터의 전역 WebFilter 중복 등록, 허용 경로 목록, Boot 기본 사용자 자동 구성이 물러나는지를 본다. */
 class JwtAuthFilterRegistrationTest {
@@ -37,7 +41,10 @@ class JwtAuthFilterRegistrationTest {
     )
     class Config {
         @Bean
-        fun jwtProvider(): JwtProvider = mockk { every { validateAndGetUserId(TOKEN) } returns USER_ID }
+        fun jwtProvider(): JwtProvider = mockk { every { validate(TOKEN) } returns AccessToken(USER_ID, FAMILY) }
+
+        @Bean
+        fun refreshTokenService(): RefreshTokenService = mockk { every { isLive(FAMILY) } returns Mono.just(true) }
 
         @Bean
         fun principalProbe() = coRouter { GET("/probe") { ok().bodyValueAndAwait(currentUserId()) } }
@@ -56,7 +63,49 @@ class JwtAuthFilterRegistrationTest {
                 .expectBody(Long::class.java).isEqualTo(USER_ID)
 
             val jwtProvider = ctx.getBean(JwtProvider::class.java)
-            verify(exactly = 1) { jwtProvider.validateAndGetUserId(TOKEN) }
+            verify(exactly = 1) { jwtProvider.validate(TOKEN) }
+            verify(exactly = 1) { ctx.getBean(RefreshTokenService::class.java).isLive(FAMILY) }
+        }
+    }
+
+    private fun withLiveCheck(live: Mono<Boolean>, block: (WebTestClient, RefreshTokenService) -> Unit) {
+        ReactiveWebApplicationContextRunner().withUserConfiguration(Config::class.java).run { ctx ->
+            assertThat(ctx).hasNotFailed()
+            val refreshTokens = ctx.getBean(RefreshTokenService::class.java)
+            every { refreshTokens.isLive(FAMILY) } returns live
+            block(WebTestClient.bindToApplicationContext(ctx).build(), refreshTokens)
+        }
+    }
+
+    @Test
+    fun `a token of a revoked login is a 401, checked once`() = withLiveCheck(Mono.just(false)) { client, refreshTokens ->
+        client.get().uri("/probe").cookie("token", TOKEN).exchange().expectStatus().isUnauthorized
+
+        verify(exactly = 1) { refreshTokens.isLive(FAMILY) }
+    }
+
+    // token 쿠키는 Path=/ 라 정적 파일과 로그인 요청에도 실린다.
+    @Test
+    fun `open paths do not check the login even with a token`() = withLiveCheck(Mono.just(true)) { client, refreshTokens ->
+        listOf("/app.html", "/tide-app/api.js", "/api/auth/unknown").forEach {
+            client.get().uri(it).cookie("token", TOKEN).exchange().expectStatus().isNotFound
+        }
+
+        verify(exactly = 0) { refreshTokens.isLive(any()) }
+    }
+
+    // 401 이면 화면이 로그인으로 가 버린다. 확인하지 못한 것은 503 이다.
+    @Test
+    fun `a request whose login cannot be checked is a 503`() = withLiveCheck(Mono.error(IllegalStateException("db down"))) { client, _ ->
+        client.get().uri("/probe").cookie("token", TOKEN).exchange().expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+    }
+
+    @Test
+    fun `a check that does not finish is cancelled and answered with a 503`() {
+        val cancelled = AtomicBoolean()
+        withLiveCheck(Mono.never<Boolean>().doOnCancel { cancelled.set(true) }) { client, _ ->
+            client.get().uri("/probe").cookie("token", TOKEN).exchange().expectStatus().isEqualTo(HttpStatus.SERVICE_UNAVAILABLE)
+            assertThat(cancelled).isTrue()
         }
     }
 
@@ -98,5 +147,6 @@ class JwtAuthFilterRegistrationTest {
     private companion object {
         const val TOKEN = "t"
         const val USER_ID = 7L
+        val FAMILY: UUID = UUID.randomUUID()
     }
 }

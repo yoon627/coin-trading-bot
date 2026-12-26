@@ -1,8 +1,18 @@
 package com.trading.bot.persistence
 
+import com.trading.bot.api.RequestValidators
+import com.trading.bot.auth.AuthController
+import com.trading.bot.auth.JwtProvider
 import com.trading.bot.auth.RefreshTokenService
 import com.trading.bot.auth.RefreshTokenService.Refresh
+import com.trading.bot.auth.SecurityConfig
+import com.trading.bot.auth.currentUserId
 import com.trading.bot.ci.RepoFiles
+import com.trading.bot.persistence.entity.UserEntity
+import com.trading.bot.security.SecretKeyMaterialProvider
+import com.trading.bot.security.UserSecretsService
+import io.mockk.every
+import io.mockk.mockk
 import java.sql.Connection
 import java.sql.DriverManager
 import java.time.Clock
@@ -25,11 +35,20 @@ import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.data.r2dbc.DataR2dbcTest
+import org.springframework.boot.test.context.runner.ReactiveWebApplicationContextRunner
+import org.springframework.context.annotation.Bean
+import org.springframework.http.HttpHeaders
+import org.springframework.http.MediaType
 import org.springframework.r2dbc.core.DatabaseClient
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.web.reactive.server.WebTestClient
 import org.springframework.transaction.ReactiveTransactionManager
 import org.springframework.transaction.reactive.TransactionalOperator
+import org.springframework.web.reactive.config.EnableWebFlux
+import org.springframework.web.reactive.function.server.bodyValueAndAwait
+import org.springframework.web.reactive.function.server.coRouter
 
 /**
  * 실제 Postgres 로 리프레시 토큰의 회전·재사용 감지·만료를 본다. 거절해야 할 것이 통과하면 훔친 토큰으로 계속 들어올 수 있어
@@ -39,6 +58,7 @@ import org.springframework.transaction.reactive.TransactionalOperator
 class RefreshTokenRoundTripTest {
 
     @Autowired private lateinit var repository: RefreshTokenRepository
+    @Autowired private lateinit var userRepository: UserRepository
     @Autowired private lateinit var databaseClient: DatabaseClient
     @Autowired private lateinit var transactionManager: ReactiveTransactionManager
 
@@ -232,6 +252,86 @@ class RefreshTokenRoundTripTest {
         service.revoke(token)
 
         assertThat(refresh(token)).isEqualTo(Refresh.Rejected)
+    }
+
+    // 접근 JWT 는 계열에 살아 있는 행이 있을 때만 통한다.
+    @Test
+    fun `a login is live through rotation and not after logout, reuse, its end or an unknown id`(): Unit = runBlocking {
+        val userId = insertUser("live")
+        suspend fun live(familyId: UUID) = service.isLive(familyId).awaitSingle()
+        val loggedOut = service.issue(userId, remember = true)
+        val reused = service.issue(userId, remember = true)
+        val session = service.issue(userId, remember = false)
+
+        val rotated = refresh(loggedOut.token) as Refresh.Rotated
+        assertThat(rotated.familyId).isEqualTo(loggedOut.familyId)
+        assertThat(live(loggedOut.familyId)).isTrue()
+        service.revokeLogin(loggedOut.familyId)
+        assertThat(live(loggedOut.familyId)).isFalse()
+
+        refresh(reused.token)
+        advance(RefreshTokenService.CONCURRENT_GRACE.plusSeconds(1))
+        assertThat(refresh(reused.token)).isEqualTo(Refresh.Rejected)
+        assertThat(live(reused.familyId)).isFalse()
+
+        assertThat(live(session.familyId)).isTrue()
+        advance(RefreshTokenService.SESSION_FOR)
+        assertThat(live(session.familyId)).isFalse()
+        assertThat(live(UUID.randomUUID())).isFalse()
+    }
+
+    // @Configuration 을 붙이면 @DataR2dbcTest 가 앱 설정 대신 이것을 쓴다.
+    @EnableWebFlux
+    class Web {
+        @Bean
+        fun probe() = coRouter { GET("/probe") { ok().bodyValueAndAwait(currentUserId()) } }
+    }
+
+    // 확인이 잘못 '끊김' 으로 답하면 봇은 도는데 모든 API 가 401 이고 헬스체크는 초록이다. 실제 DB·필터·컨트롤러를 이어서 본다.
+    @Test
+    fun `an access token works through a refresh and is refused right after logout`() {
+        val username = "it-web-$runId"
+        val userId = runBlocking {
+            userRepository.save(UserEntity(username = username, password = BCryptPasswordEncoder(4).encode("long-enough-pass"))).awaitSingle().id!!
+        }
+        val keys = mockk<SecretKeyMaterialProvider> {
+            every { jwtKeyBytes() } returns ByteArray(32) { it.toByte() }
+            every { jwtExpirationMs() } returns 3_600_000L
+        }
+        ReactiveWebApplicationContextRunner()
+            .withUserConfiguration(Web::class.java, SecurityConfig::class.java, AuthController::class.java, JwtProvider::class.java, RefreshTokenService::class.java, RequestValidators::class.java)
+            .withBean(UserRepository::class.java, { userRepository })
+            .withBean(RefreshTokenRepository::class.java, { repository })
+            .withBean(TransactionalOperator::class.java, { TransactionalOperator.create(transactionManager) })
+            .withBean(SecretKeyMaterialProvider::class.java, { keys })
+            .withBean(UserSecretsService::class.java, { mockk() })
+            .run { ctx ->
+                assertThat(ctx).hasNotFailed()
+                val client = WebTestClient.bindToApplicationContext(ctx).build()
+                fun probe(token: String) = client.get().uri("/probe").cookie("token", token).exchange()
+
+                // /refresh 는 쿠키를 헤더로 직접 써서 responseCookies 에 보이지 않는다.
+                fun cookies(response: WebTestClient.ResponseSpec): Map<String, String> =
+                    response.expectStatus().isOk.returnResult(String::class.java).responseHeaders[HttpHeaders.SET_COOKIE].orEmpty()
+                        .associate { it.substringBefore('=') to it.substringAfter('=').substringBefore(';') }
+                fun auth(path: String, refresh: String) = cookies(client.post().uri("/api/auth/$path").cookie("refresh", refresh).exchange())
+
+                val login = cookies(
+                    client.post().uri("/api/auth/login").contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(mapOf("username" to username, "password" to "long-enough-pass")).exchange(),
+                )
+                val first = login.getValue("token")
+                probe(first).expectStatus().isOk.expectBody(Long::class.java).isEqualTo(userId)
+
+                val refreshed = auth("refresh", login.getValue("refresh"))
+                val second = refreshed.getValue("token")
+                probe(first).expectStatus().isOk
+                probe(second).expectStatus().isOk
+
+                auth("logout", refreshed.getValue("refresh"))
+                probe(first).expectStatus().isUnauthorized
+                probe(second).expectStatus().isUnauthorized
+            }
     }
 
     @Test
