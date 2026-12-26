@@ -63,7 +63,7 @@ class CandleAggregator(
         for (interval in AGGREGATE_INTERVALS) raiseFloor(prefix(exchange, market, interval), alignToPeriodStart(now, interval))
     }
 
-    /** 구독에서 빠진 마켓의 집계 period 와 바닥을 지운다. 다시 구독되면 시드가 새로 정한다. */
+    /** 수집을 멈춘 마켓(구독에서 빠졌거나 404)의 집계 period 와 바닥을 지운다. 다시 수집하면 시드가 새로 정한다. */
     fun forget(exchange: Exchange, market: String) {
         val marketPrefix = "$exchange:$market:"
         periods.keys.removeIf { it.startsWith(marketPrefix) }

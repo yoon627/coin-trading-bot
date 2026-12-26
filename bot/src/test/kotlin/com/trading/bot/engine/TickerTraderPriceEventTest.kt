@@ -156,7 +156,7 @@ class TickerTraderPriceEventTest {
     }
 
     @Test
-    fun `a flat ticker buys on a trade, with today's daily close replaced by the trade price`() = runTest {
+    fun `a flat ticker buys on a trade, judged by the store candles at the trade price`() = runTest {
         val candles = slot<List<NormalizedCandle>>()
         coEvery { strategy.shouldBuyNormalized(capture(candles), 123.0, any()) } returns true
         val state = flat()
@@ -166,10 +166,7 @@ class TickerTraderPriceEventTest {
         job.cancel()
 
         coVerify(exactly = 1) { positionManager.buy("KRW-BTC", state, 123.0, "test_strategy") }
-        assertEquals(123.0, candles.captured.first().closePrice)
-        assertEquals(storeCandles.size, candles.captured.size)
-        assertEquals(storeCandles.drop(1), candles.captured.drop(1))
-        assertEquals(100.0, storeCandles.first().closePrice, "저장소의 일봉은 바꾸지 않는다")
+        assertEquals(storeCandles, candles.captured)
     }
 
     @Test
