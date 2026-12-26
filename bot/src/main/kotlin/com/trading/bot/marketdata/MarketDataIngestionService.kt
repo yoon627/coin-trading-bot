@@ -89,7 +89,7 @@ class MarketDataIngestionService(
     // 연속 tick 이 동시에 재시작해 WS 연결이 여러 개 생기지 않게 한다.
     private val restartMutex = Mutex()
 
-    // seed 가 실패한 마켓과 다음 시도 시각·간격. 수집 코루틴만 읽고 쓴다.
+    // seed 가 실패했거나 404 로 멈춘 마켓과 다음 시도 시각·간격. 수집 코루틴만 읽고 쓴다.
     private data class SeedRetry(val nextAt: Instant, val backoff: Duration)
 
     private val seedRetries = mutableMapOf<String, SeedRetry>()
@@ -100,6 +100,12 @@ class MarketDataIngestionService(
 
     private val reconciles = mutableMapOf<String, Reconcile>()
     private var overdueAlertedFor: Instant? = null
+
+    // 분봉이 404 인 마켓. [rounds] 는 마지막으로 받은 뒤의 404 횟수(다른 실패는 세지도 되돌리지도 않는다).
+    // [stopped] 면 분봉·대조를 쉬고 seed 재시도로만 돌아왔는지 본다. 분봉을 받으면 지운다. 수집 코루틴만 읽고 쓴다.
+    private data class MissingMarket(val rounds: Int, val stopped: Boolean)
+
+    private val missingMarkets = mutableMapOf<String, MissingMarket>()
 
     companion object {
         private const val CANDLE_COLLECT_INTERVAL_MS = 60_000L
@@ -128,6 +134,9 @@ class MarketDataIngestionService(
 
         private val SEED_RETRY_FIRST: Duration = Duration.ofMinutes(1)
         private val SEED_RETRY_MAX: Duration = Duration.ofMinutes(30)
+
+        // 그사이 한 번도 못 받고 404 가 이만큼이면 업비트에 없는 마켓으로 본다.
+        private const val MISSING_AFTER_ROUNDS = 3
 
         // 이 시간 넘게 시세를 못 받으면 ERROR(Discord) 한 번. 재시작으로 금방 풀리는 끊김은 알리지 않는다.
         internal const val FEED_OUTAGE_ALERT_MS = 300_000L
@@ -218,19 +227,22 @@ class MarketDataIngestionService(
     }
 
     /**
-     * 빠진 마켓은 저장소·집계기·재시도·대조 상태에서 지우고 새로 들어온 마켓(빠졌다 돌아온 마켓 포함)은 시드한다. 지우지 않으면
+     * 빠진 마켓은 저장소·집계기·재시도·대조·404 상태에서 지우고 새로 들어온 마켓(빠졌다 돌아온 마켓 포함)은 시드한다. 지우지 않으면
      * 돌아온 마켓의 멈춘 오늘 일봉을 엔진이 '오늘' 로 받아 매수 판단에 쓴다.
      */
     internal suspend fun syncCandleMarkets(previous: List<String>, current: List<String>): List<String> {
         (previous - current.toSet()).forEach { market ->
             seedRetries.remove(market)
             reconciles.remove(market)
+            missingMarkets.remove(market)
             marketDataStore.forget(Exchange.UPBIT, market)
             candleAggregator.forget(Exchange.UPBIT, market)
         }
         seedDailyCandles(current.filter { it !in previous })
         return current
     }
+
+    private fun isStopped(market: String) = missingMarkets[market]?.stopped == true
 
     private suspend fun guarded(step: String, block: suspend () -> Unit) {
         try {
@@ -244,17 +256,46 @@ class MarketDataIngestionService(
     }
 
     internal suspend fun collectCandlesRound(markets: List<String>) {
-        for ((index, market) in markets.withIndex()) {
+        val newlyMissing = mutableListOf<String>()
+        for ((index, market) in markets.filterNot(::isStopped).withIndex()) {
             if (index > 0) delay(CANDLE_REQUEST_SPACING_MS.milliseconds)
             try {
                 fetchM1WithRateLimitRetry(market)
+                val missing = missingMarkets.remove(market)
+                if (missing != null && missing.rounds >= MISSING_AFTER_ROUNDS) log.info("{} 분봉을 다시 받는다", market)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log.warn("Candle collection failed for {}: {}", market, e.message)
+                val rounds = if (isNotFound(e)) countNotFound(market) else 0
+                if (rounds < MISSING_AFTER_ROUNDS) log.warn("Candle collection failed for {}: {}", market, e.message)
+                if (rounds == MISSING_AFTER_ROUNDS) newlyMissing += market
             }
         }
+        if (newlyMissing.isNotEmpty()) {
+            log.error(
+                "[MARKET MISSING] 분봉이 {}번 404 라 봉 수집을 멈췄다: {} — 상장 폐지면 봇 종목 목록에서 빼라(보유분은 업비트에서 직접 처리). {}분마다 다시 확인한다.",
+                MISSING_AFTER_ROUNDS, newlyMissing, SEED_RETRY_MAX.toMinutes(),
+            )
+        }
     }
+
+    /**
+     * 404 횟수를 올리고 [MISSING_AFTER_ROUNDS] 부터 멈춘다. 업비트의 일시 오류일 수 있어 seed 재시도가 성공하면 다시 받는다.
+     * 저장소는 그 재시도도 404 일 때 지운다 — 바로 지우면 살아 있는 마켓의 체결 매수가 꺼지고 엔진들이 REST 일봉으로 몰린다.
+     */
+    private fun countNotFound(market: String): Int {
+        val rounds = (missingMarkets[market]?.rounds ?: 0) + 1
+        val stop = rounds >= MISSING_AFTER_ROUNDS
+        missingMarkets[market] = MissingMarket(rounds, stop)
+        if (stop) {
+            reconciles.remove(market)
+            candleAggregator.forget(Exchange.UPBIT, market)
+            seedRetries[market] = SeedRetry(clock.instant().plus(SEED_RETRY_MAX), SEED_RETRY_MAX)
+        }
+        return rounds
+    }
+
+    private fun isNotFound(e: Throwable): Boolean = (e as? WebClientResponseException)?.statusCode?.value() == 404
 
     private suspend fun fetchM1WithRateLimitRetry(market: String) {
         ingest(withRateLimitRetry(market) { upbitMarketFeed.getCandles(market, CandleInterval.M1, M1_FETCH_COUNT) })
@@ -406,7 +447,7 @@ class MarketDataIngestionService(
         }
     }
 
-    /** 기동 seed 가 실패한 마켓을 간격을 두 배씩(최대 30분) 늘려 다시 seed 한다. 실패 WARN 은 처음 한 번만 남는다. */
+    /** seed 가 실패했거나 404 로 멈춘 마켓을 간격을 두 배씩(최대 30분) 늘려 다시 seed 한다. seed 실패 WARN 은 처음 한 번만 남는다. */
     internal suspend fun retryFailedSeeds() {
         val due = seedRetries.filterValues { !clock.instant().isBefore(it.nextAt) }
         for ((index, entry) in due.entries.withIndex()) {
@@ -414,6 +455,7 @@ class MarketDataIngestionService(
             val (market, retry) = entry
             if (seedMarket(market, quiet = true)) {
                 seedRetries.remove(market)
+                missingMarkets.computeIfPresent(market) { _, missing -> missing.copy(stopped = false) }
             } else {
                 val backoff = minOf(retry.backoff.multipliedBy(2), SEED_RETRY_MAX)
                 seedRetries[market] = SeedRetry(clock.instant().plus(backoff), backoff)
@@ -433,7 +475,8 @@ class MarketDataIngestionService(
         val target = today.minus(1, ChronoUnit.DAYS)
         val replaced = mutableListOf<String>()
         var requested = false
-        for (market in markets) {
+        val collected = markets.filterNot(::isStopped)
+        for (market in collected) {
             val state = reconciles[market]?.takeIf { it.day == target } ?: run {
                 reconciles[market]?.takeIf { !it.done }?.let { log.warn("{} 전일 일봉({}) 대조를 끝내지 못한 채 날짜가 바뀌었다", market, it.day.atZone(ZoneOffset.UTC).toLocalDate()) }
                 Reconcile(target, since = now).also { reconciles[market] = it }
@@ -455,7 +498,7 @@ class MarketDataIngestionService(
             // 원인은 집계 결함·수집 공백·경계 직후 seed 중 무엇인지 여기서 알 수 없다.
             log.error("[DAILY CANDLE] store 의 전일 일봉이 업비트와 달라 업비트 값으로 바꿨다: {} — 마켓별 값은 WARN", replaced)
         }
-        val unfinished = markets.filter {
+        val unfinished = collected.filter {
             reconciles[it]?.let { s -> s.day == target && !s.done && !now.isBefore(s.since.plus(RECONCILE_OVERDUE)) } == true
         }
         if (unfinished.isNotEmpty() && overdueAlertedFor != target) {
@@ -521,6 +564,7 @@ class MarketDataIngestionService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (isNotFound(e) && isStopped(market)) marketDataStore.forget(Exchange.UPBIT, market)
             if (quiet) log.debug("D1 seed retry failed for {}: {}", market, e.message) else log.warn("D1 seed failed for {}: {} — retrying with backoff", market, e.message)
             false
         }
