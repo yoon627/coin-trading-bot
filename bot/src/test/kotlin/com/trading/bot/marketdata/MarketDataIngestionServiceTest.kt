@@ -2,8 +2,7 @@ package com.trading.bot.marketdata
 
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
-import ch.qos.logback.classic.spi.ILoggingEvent
-import ch.qos.logback.core.read.ListAppender
+import com.trading.bot.concurrentLogAppender
 import com.trading.bot.config.MarketDataWatchdogProperties
 import com.trading.bot.stream.CandleAggregator
 import com.trading.common.config.PriceEventsProperties
@@ -190,7 +189,7 @@ class MarketDataIngestionServiceTest {
 
     private inline fun warnsDuring(block: () -> Unit): List<String> {
         val logger = LoggerFactory.getLogger(MarketDataIngestionService::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             block()
@@ -350,7 +349,7 @@ class MarketDataIngestionServiceTest {
         every { feed.drainDropped() } returns mapOf("BTC/KRW" to 2L)
         every { feed.drainParseFailures() } returns mapOf("ETH/KRW" to 4L)
         val logger = LoggerFactory.getLogger(MarketDataIngestionService::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             service.logTradeIntake(listOf("BTC/KRW", "ETH/KRW"))
@@ -372,7 +371,7 @@ class MarketDataIngestionServiceTest {
         coEvery { feed.getCandles(any(), any(), any()) } returns emptyList()
         val service = following()
         val logger = LoggerFactory.getLogger(MarketDataIngestionService::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         fun errors() = appender.list.filter { it.level == Level.ERROR }.map { it.formattedMessage }
         try {
@@ -409,7 +408,7 @@ class MarketDataIngestionServiceTest {
         coEvery { feed.getCandles(any(), any(), any()) } returns emptyList()
         val service = following(watchdog = MarketDataWatchdogProperties(enabled = false))
         val logger = LoggerFactory.getLogger(MarketDataIngestionService::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             service.start()
@@ -429,7 +428,7 @@ class MarketDataIngestionServiceTest {
 
     private fun errorLog(block: (() -> List<String>) -> Unit) {
         val logger = LoggerFactory.getLogger(MarketDataIngestionService::class.java) as Logger
-        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        val appender = concurrentLogAppender()
         logger.addAppender(appender)
         try {
             block { appender.list.filter { it.level == Level.ERROR }.map { it.formattedMessage } }
@@ -485,10 +484,11 @@ class MarketDataIngestionServiceTest {
         coEvery { feed.getCandles(any(), any(), any()) } returns emptyList()
         val service = MarketDataIngestionService(
             feed, store, aggregator, MarketDataWatchdogProperties(), PriceEventsProperties(), clock,
-            subscriptionDebounceMs = 200, resubscribeMinIntervalMs = 1_000,
+            subscriptionDebounceMs = 200, resubscribeMinIntervalMs = 2_000,
         )
         try {
             service.start()
+            val requestedAt = System.currentTimeMillis()
             subscription.update(bot, listOf("KRW-BTC"))
             subscription.update(Any(), listOf("KRW-ETH"))
             verify(timeout = 5_000) { feed.marketFlow(listOf("BTC/KRW", "ETH/KRW"), true, any(), any()) }
@@ -500,8 +500,9 @@ class MarketDataIngestionServiceTest {
             val deadline = System.currentTimeMillis() + 5_000
             while (connectedAt.size < 2 && System.currentTimeMillis() < deadline) Thread.sleep(10)
             assertTrue(connectedAt.size >= 2, "두 번째 연결 시각이 없다: $connectedAt")
-            // 연결 시각 사이로 잰다 — 시험 스레드가 늦게 깨어나도 흔들리지 않는다.
-            assertTrue(connectedAt[1] - connectedAt[0] >= 1_000, "최소 간격 전에 다시 연결했다: $connectedAt")
+            // 서비스는 첫 연결을 띄우기 직전부터 최소 간격을 잰다. 그보다 늦은 첫 호출 시각부터 재면 몇 ms 모자랄 수 있어 요청 시각부터 잰다.
+            // 간격을 두지 않으면 debounce 두 번 뒤(1초 안)에 다시 연결한다.
+            assertTrue(connectedAt[1] - requestedAt >= 2_000, "최소 간격 전에 다시 연결했다: requestedAt=$requestedAt $connectedAt")
         } finally {
             service.stop()
         }
